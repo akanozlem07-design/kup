@@ -15,8 +15,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const CL = require('./cluster');
 
 const PORT = process.env.PORT || 8080;
+const MAXP = Math.max(10, +process.env.KUP_MAXP || 100);   // sunucu başına en çok oyuncu (büyük makinede KUP_MAXP ile yükselt)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SECRET = process.env.KUP_SECRET || '';   // doluysa: boş sunucuyu yeniden kurma yetkisi imzayla doğrulanır
 const PUB = __dirname;
@@ -251,13 +253,175 @@ function snapMsg(S, t) {
   return { t, host: S.host, snap: { at: Date.now(), tod: todNow(S), cont: S.cont, ct: S.ct, dt: S.dt, boats: bo, bt: S.bt, cr: S.cr } };
 }
 
+/* ---------- Yakınlık (AOI): herkes herkese her şeyi göndermesin ----------
+   - Konumlar: yakındakilere her güncelleme, ortadakilere 8'de 1 (~1/sn), uzaktakilere 64'te 1 (ve 100 ms'de bir TEK paket 'pms').
+   - Bloklar: sadece AOI_BLK parça içindekilere; uzaktakiler o bölgeye yaklaşınca eksik kalan parçayı bir kerede alır.
+   - Moblar/XP/eşya: alıcının çevresindekiler. Mob vuruşu ve doğurma sadece moblara bakan oyuncuya gider.
+   Ayar: NEAR/MID (parça = 16 blok), AOI_BLK, MOBR (blok). */
+const NEAR = 8, MID = 20, AOI_BLK = 16, MOBR = 192, EVR = 160;
+const GRID = {}, AUTHC = {}, DQ = new Set();   // GRID: sunucu -> [boyut0, boyut1, boyut2] (her biri parça -> Set(oyuncu))
+const gkey = (cx, cz) => cx * 100003 + cz;
+const dpre = dm => dm === 2 ? 'E' : dm ? 'N' : '';
+function gridMap(h, dm) { const g = GRID[h] || (GRID[h] = [new Map(), new Map(), new Map()]); return g[dm]; }
+function gridPut(c) {
+  const m = gridMap(c.cur, c.gdm), k = gkey(c.gcx, c.gcz); let s = m.get(k);
+  if (!s) m.set(k, s = new Set());
+  s.add(c); c.gk = k;
+}
+function gridDrop(c, h) {
+  if (c.gk === undefined) return;
+  const g = GRID[h];
+  if (g) { const m = g[c.gdm], s = m.get(c.gk); if (s) { s.delete(c); if (!s.size) m.delete(c.gk); } }
+  c.gk = undefined;
+}
+function authDirty(h) { delete AUTHC[h]; }
+/* Moblara bakan oyuncu: boyuttaki en küçük giriş sıralı oyuncu (istemcideki authId ile aynı kural). */
+function authC(h, dm) {
+  let a = AUTHC[h]; if (!a) a = AUTHC[h] = [undefined, undefined, undefined];
+  if (a[dm] === undefined) {
+    let best = null;
+    const r = ROOMS[h]; if (r) for (const o of r) if (o.gdm === dm && (!best || o.ord < best.ord)) best = o;
+    a[dm] = best;
+  }
+  return a[dm];
+}
+function sendChunk(c, k, d, t) {
+  const l = []; for (const i in d) l.push([k, +i, d[i]]);
+  for (let i = 0; i < l.length; i += 1000) send(c, { t: 'blk', b: l.slice(i, i + 1000), ts: t });
+}
+/* Oyuncunun konumunu ızgarada günceller. Parça/boyut değiştiyse: çıkılan parçaların zamanı yazılır, girilen parçalardan
+   (biz uzaktayken değişmiş olanlar) güncel hali gönderilir. */
+function placeC(c, x, z, dm) {
+  c.px = x; c.pz = z;
+  const cx = Math.floor(x / 16), cz = Math.floor(z / 16), had = c.gk !== undefined;
+  if (had && cx === c.gcx && cz === c.gcz && dm === c.gdm) return;
+  const h = c.cur, S = SERVERS[h], ocx = c.gcx, ocz = c.gcz, odm = c.gdm;
+  if (had) gridDrop(c, h);
+  c.gcx = cx; c.gcz = cz; c.gdm = dm; gridPut(c);
+  if (!had || odm !== dm) authDirty(h);
+  if (!S) return;
+  const R = AOI_BLK, now = Date.now(), same = had && odm === dm;
+  if (c.ctn > 6000) { c.cts = {}; c.ctn = 0; }   // taşarsa: bilinmeyen parça "katılımdan beri değişti mi" diye bakılır (güvenli, biraz fazla gönderir)
+  if (had) {
+    const pre = dpre(odm);
+    for (let a = ocx - R; a <= ocx + R; a++) for (let b = ocz - R; b <= ocz + R; b++) {
+      if (same && Math.abs(a - cx) <= R && Math.abs(b - cz) <= R) continue;
+      const k = pre + a + ',' + b;
+      if (S.cr[k]) { if (c.cts[k] === undefined) c.ctn++; c.cts[k] = now; }
+    }
+  }
+  const pre = dpre(dm);
+  for (let a = cx - R; a <= cx + R; a++) for (let b = cz - R; b <= cz + R; b++) {
+    if (same && Math.abs(a - ocx) <= R && Math.abs(b - ocz) <= R) continue;
+    const k = pre + a + ',' + b, d = S.edits[k];
+    if (!d) continue;
+    const t = S.cr[k] || 0;
+    if (t > (c.cts[k] || c.joinAt || 0)) sendChunk(c, k, d, t);
+    if (c.cts[k] !== undefined) { delete c.cts[k]; c.ctn--; }
+  }
+}
+function pmTo(o, e) {
+  if (o.qm) { o.qm.set(e[0], e); DQ.add(o); }
+  else if (o.open) raw(o, frame(1, Buffer.from(JSON.stringify({ t: 'pm', id: e[0], x: e[1], y: e[2], z: e[3], yaw: e[4], pitch: e[5], dim: e[6] }))), true);
+}
+function posFan(c, h, p) {
+  const r = ROOMS[h]; if (!r) return;
+  const dimChanged = c.gdm !== undefined && c.gdm !== p.dim;
+  placeC(c, p.x, p.z, p.dim);
+  if (r.size < 2) return;
+  const seq = c.pseq = ((c.pseq | 0) + 1) | 0;
+  const e = [c.me.id, p.x, p.y, p.z, p.yaw, p.pitch, p.dim];
+  if (dimChanged || (seq & 63) === 0) { for (const o of r) if (o !== c) pmTo(o, e); }
+  else {
+    const mid = (seq & 7) === 0;
+    if (r.size <= 80) {
+      for (const o of r) {
+        if (o === c || o.gdm !== p.dim) continue;
+        const d = Math.max(Math.abs(o.gcx - c.gcx), Math.abs(o.gcz - c.gcz));
+        if (d <= NEAR || (mid && d <= MID)) pmTo(o, e);
+      }
+    } else {
+      const gm = gridMap(h, p.dim), W = mid ? MID : NEAR;
+      for (let a = c.gcx - W; a <= c.gcx + W; a++) for (let b = c.gcz - W; b <= c.gcz + W; b++) {
+        const s = gm.get(gkey(a, b)); if (s) for (const o of s) if (o !== c) pmTo(o, e);
+      }
+    }
+  }
+  const au = authC(h, p.dim);   // moblara bakan herkesin konumunu bilmeli
+  if (au && au !== c) pmTo(au, e);
+}
+function flushPms() {
+  for (const o of DQ) {
+    DQ.delete(o);
+    if (!o.open || !o.qm || !o.qm.size) continue;
+    const l = [...o.qm.values()]; o.qm.clear();
+    for (let i = 0; i < l.length; i += 200) raw(o, frame(1, Buffer.from(JSON.stringify({ t: 'pms', l: i || l.length > 200 ? l.slice(i, i + 200) : l }))), true);
+  }
+}
+function blkFan(h, clean, now, from) {
+  const r = ROOMS[h]; if (!r || r.size < 2) return;
+  const by = new Map();
+  for (const e of clean) { let a = by.get(e[0]); if (!a) by.set(e[0], a = []); a.push(e); }
+  for (const [k, list] of by) {
+    const mm = /^([EN]?)(-?\d+),(-?\d+)$/.exec(k); if (!mm) continue;
+    const dm = mm[1] === 'E' ? 2 : mm[1] === 'N' ? 1 : 0, cx = +mm[2], cz = +mm[3];
+    let fr = null;
+    const out = o => { if (o === from) return; if (!fr) fr = frame(1, Buffer.from(JSON.stringify({ t: 'blk', b: list, ts: now }))); raw(o, fr); };
+    if (r.size <= 120) {
+      for (const o of r) if (o.gk === undefined || (o.gdm === dm && Math.abs(o.gcx - cx) <= AOI_BLK && Math.abs(o.gcz - cz) <= AOI_BLK)) out(o);
+    } else {
+      const gm = gridMap(h, dm);
+      for (let a = cx - AOI_BLK; a <= cx + AOI_BLK; a++) for (let b = cz - AOI_BLK; b <= cz + AOI_BLK; b++) {
+        const s = gm.get(gkey(a, b)); if (s) for (const o of s) out(o);
+      }
+    }
+  }
+}
+/* Mob anlık görüntüsü: her alıcıya sadece çevresindeki moblar (istemci listede olmayanı siler, yani bu doğru çalışır). */
+function mobFan(c, r, d) {
+  const l = d.l; let full = null;
+  for (const o of r) {
+    if (o === c || o.gdm !== d.dm) continue;
+    let sub = l;
+    if (o.gk !== undefined) {
+      sub = [];
+      for (let i = 0; i < l.length; i++) { const e = l[i]; if (Array.isArray(e) && Math.abs(e[2] - o.px) <= MOBR && Math.abs(e[4] - o.pz) <= MOBR) sub.push(e); }
+    }
+    if (!sub.length && o.mobE) continue;
+    o.mobE = !sub.length;
+    if (sub.length === l.length) { if (!full) full = frame(1, Buffer.from(JSON.stringify({ t: 'ev', from: c.me.id, k: 'mobs', d: { dm: d.dm, l } }))); raw(o, full, true); }
+    else raw(o, frame(1, Buffer.from(JSON.stringify({ t: 'ev', from: c.me.id, k: 'mobs', d: { dm: d.dm, l: sub } }))), true);
+  }
+}
+function evFan(c, h, k, d) {
+  const r = ROOMS[h]; if (!r) return;
+  if (k === 'mobs' && d && Array.isArray(d.l) && typeof d.dm === 'number') return mobFan(c, r, d);
+  const msg = { t: 'ev', from: c.me.id, k, d };
+  if (k === 'mhit' || k === 'mspawn') {   // sadece moblara bakan oyuncu işler
+    const dm = k === 'mspawn' && d && typeof d.dm === 'number' ? d.dm : c.gdm, au = dm === 0 || dm === 1 || dm === 2 ? authC(h, dm) : null;
+    if (au) { if (au !== c) send(au, msg); return; }
+  }
+  if ((k === 'xp' || k === 'drop') && d && typeof d.x === 'number' && typeof d.z === 'number') {
+    let fr = null;
+    for (const o of r) {
+      if (o === c) continue;
+      if (o.gk !== undefined && (o.gdm !== (d.dm | 0) || Math.abs(o.px - d.x) > EVR || Math.abs(o.pz - d.z) > EVR)) continue;
+      if (!fr) fr = frame(1, Buffer.from(JSON.stringify(msg)));
+      raw(o, fr);
+    }
+    return;
+  }
+  bc(h, msg, c.me.id);
+}
+
 function leaveRoom(c) {
   const h = c.cur; if (!h) return;
   c.cur = null;
+  gridDrop(c, h); authDirty(h); if (c.qm) c.qm.clear();
   const r = ROOMS[h];
   const SS = SERVERS[h];
   if (SS && r && r.size) { SS.tod = todNow(SS); SS.tAt = Date.now(); SS.todAt = Date.now(); markS(h); }   // saat son oyuncu çıkınca dondurulur
-  if (r) { r.delete(c); if (!r.size) delete ROOMS[h]; }
+  if (r) { r.delete(c); if (!r.size) { delete ROOMS[h]; delete GRID[h]; delete AUTHC[h]; } }
   if (SS && SS.boats) for (const u in SS.boats) { const B = SS.boats[u]; if (B.rd === c.me.id) { B.rd = ''; bc(h, { t: 'boat', a: 'mv', u, x: B.x, y: B.y, z: B.z, yaw: B.yaw, rd: '' }); markS(h); } }
   bc(h, { t: 'pq', id: c.me.id });
   if (SS && r) {
@@ -342,7 +506,7 @@ function handle(c, m) {
       if (!label) return bad(c, m, 'Adres geçersiz.');
       if (SERVERS[host]) return bad(c, m, 'Bu adres zaten alınmış.');
       if (myList().filter(x => SERVERS[x] && SERVERS[x].owner.id === me.id).length >= 5) return bad(c, m, 'En fazla 5 sunucu açabilirsin.');
-      const S2 = SERVERS[host] = mkServer({ host, name: str(m.name, 60), desc: str(m.desc, 300), logo: str(m.logo, 20000), max: Math.min(Math.max(+m.max || 10, 1), 100),
+      const S2 = SERVERS[host] = mkServer({ host, name: str(m.name, 60), desc: str(m.desc, 300), logo: str(m.logo, 20000), max: Math.min(Math.max(+m.max || 10, 1), MAXP),
         mode: str(m.mode, 20), type: str(m.type, 20), seed: m.seed, seedText: str(m.seedText, 60), owner: { id: me.id, name: me.name } });
       if (DELETED[host]) { delete DELETED[host]; mark('deleted'); }
       S2.players[me.id] = { name: me.name, role: 'owner' };
@@ -360,7 +524,7 @@ function handle(c, m) {
         const oid = str(mt.owner.id, 40);
         if (/^u[0-9a-z]{10,30}$/.test(oid) && (!SECRET || str(mt.sig, 64) === sigOf(h, oid, str(mt.gen, 40), mt.seed))) {
           const oname = oid === me.id ? me.name : (str(mt.owner.name, 20) || 'Sahip');
-          S3 = SERVERS[h] = mkServer({ host: h, name: str(mt.name, 60), desc: str(mt.desc, 300), logo: str(mt.logo, 20000), max: clampN(mt.max || 10, 1, 100),
+          S3 = SERVERS[h] = mkServer({ host: h, name: str(mt.name, 60), desc: str(mt.desc, 300), logo: str(mt.logo, 20000), max: clampN(mt.max || 10, 1, MAXP),
             mode: str(mt.mode, 20), type: str(mt.type, 20), seed: typeof mt.seed === 'number' && isFinite(mt.seed) ? mt.seed : 0, seedText: str(mt.seedText, 60),
             owner: { id: oid, name: oname }, gen: str(mt.gen, 40) || newTok() });
           rebuilt = true;
@@ -398,13 +562,15 @@ function handle(c, m) {
       if (!r.has(c) && r.size >= S.max) { if (!r.size) delete ROOMS[h]; return bad(c, m, 'Sunucu dolu.'); }
       if (c.cur && c.cur !== h) leaveRoom(c);
       // aynı hesap başka bağlantıdan girdiyse eskisini at
-      for (const o of r) if (o !== c && o.me.id === me.id) { r.delete(o); o.cur = null; send(o, { t: 'kick', reason: 'Başka yerden giriş yapıldı.' }); }
+      for (const o of r) if (o !== c && o.me.id === me.id) { r.delete(o); gridDrop(o, h); authDirty(h); if (o.qm) o.qm.clear(); o.cur = null; send(o, { t: 'kick', reason: 'Başka yerden giriş yapıldı.' }); }
       if (!P[me.id]) P[me.id] = { name: me.name, role: 'member' };
       P[me.id].name = me.name;
       const first = !r.has(c);
       if (!r.size) { if (typeof S.tod !== 'number') S.tod = 0.08; S.todAt = Date.now(); }
       r.add(c); c.cur = h;
       if (first || !c.ord) c.ord = ++ORD_SEQ;
+      c.pms = !!m.pms; c.qm = c.pms ? (c.qm || new Map()) : null; c.joinAt = Date.now(); c.cts = {}; c.ctn = 0; c.mobE = false;
+      if (first) { authDirty(h); const sp = P[me.id].pos || DEFPOS(); placeC(c, num(sp.x), num(sp.z), sp.dim === 1 || sp.dim === 2 ? sp.dim : 0); }
       if (first && !m.re) bc(h, { t: 'pj', p: Object.assign({ id: me.id, name: me.name, ord: c.ord }, P[me.id].pos || DEFPOS()) }, me.id);
       if (!myList().includes(h)) { myList().push(h); mark('lists'); }
       const others = [...r].filter(x => x !== c).map(x => Object.assign({ id: x.me.id, name: x.me.name, ord: x.ord || 0 }, P[x.me.id].pos || DEFPOS()));
@@ -427,7 +593,7 @@ function handle(c, m) {
         }
       }
       if (clean.length) {
-        bc(c.cur, { t: 'blk', b: clean, ts: now }, me.id);
+        blkFan(c.cur, clean, now, c);
         if (clash.length) send(c, { t: 'blk', b: clash, ts: now });
         s.sd = true; markS(c.cur);
       }
@@ -437,15 +603,15 @@ function handle(c, m) {
       const s = SERVERS[c.cur]; if (!s) return;
       const p = { x: num(m.x), y: num(m.y), z: num(m.z), yaw: num(m.yaw), pitch: num(m.pitch), dim: m.dim === 1 || m.dim === 2 ? m.dim : 0 };
       if (s.players[me.id]) s.players[me.id].pos = p;   // dosyaya periyodik / çıkışta yazılır
-      bc(c.cur, Object.assign({ t: 'pm', id: me.id }, p), me.id, true);
+      posFan(c, c.cur, p);
       return;
     }
     case 'ev': {   // moblar, düşen eşyalar vb.: sunucu sadece iletir (to verilirse tek oyuncuya)
       const s = SERVERS[c.cur]; if (!s) return;
       if (c.mlen > 60000) return;
-      const msg = { t: 'ev', from: me.id, k: str(m.k, 12), d: m.d === undefined ? null : m.d };
-      if (typeof m.to === 'string' && m.to) { for (const o of room(c.cur)) if (o.me.id === m.to) send(o, msg); }
-      else bc(c.cur, msg, me.id);
+      const k = str(m.k, 12), d = m.d === undefined ? null : m.d;
+      if (typeof m.to === 'string' && m.to) { const msg = { t: 'ev', from: me.id, k, d }; for (const o of room(c.cur)) if (o.me.id === m.to) send(o, msg); }
+      else evFan(c, c.cur, k, d);
       return;
     }
     case 'boat': {   // tekneler: sunucu durumu tutar, diğer oyunculara yayar
@@ -522,14 +688,14 @@ function handle(c, m) {
     }
     case 'srv.edit':
       if (!adm) return bad(c, m, 'Yetkin yok.');
-      S.name = str(m.name, 60); S.desc = str(m.desc, 300); S.max = Math.min(Math.max(+m.max || S.max, 1), 100); S.logo = str(m.logo, 20000);
+      S.name = str(m.name, 60); S.desc = str(m.desc, 300); S.max = Math.min(Math.max(+m.max || S.max, 1), MAXP); S.logo = str(m.logo, 20000);
       markS(h); bc(h, { t: 'meta', info: infoOf(S, me.id) });
       return ok(c, m, { info: infoOf(S, me.id), bk: bkOf(S) });
     case 'srv.delete':
       if (!own) return bad(c, m, 'Sadece sahip silebilir.');
       bc(h, { t: 'closed' }, me.id);
-      for (const o of [...online_set(h)]) o.cur = null;
-      delete ROOMS[h]; delete SERVERS[h]; dirtyH.delete(h); goneH.add(h);
+      for (const o of [...online_set(h)]) { o.cur = null; o.gk = undefined; if (o.qm) o.qm.clear(); }
+      delete ROOMS[h]; delete GRID[h]; delete AUTHC[h]; delete SERVERS[h]; dirtyH.delete(h); goneH.add(h);
       DELETED[h] = Date.now(); mark('deleted');
       for (const u in LISTS) if (LISTS[u].includes(h)) LISTS[u] = LISTS[u].filter(x => x !== h);
       mark('lists');
@@ -618,9 +784,11 @@ function loadPage() {
   PAGE = Buffer.from(d.replace('</head>', '<meta name="build" content="' + BUILD + '"></head>'));
   PAGEGZ = zlib.gzipSync(PAGE, { level: 9 });
 }
+const clStats = () => { let p = 0; for (const h in ROOMS) p += ROOMS[h].size; return { players: p, rooms: Object.keys(ROOMS).length, servers: Object.keys(SERVERS).length, rss: process.memoryUsage().rss }; };
 const server = http.createServer((req, res) => {
   const u = req.url.split('?')[0];
   if (u === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (u.startsWith('/cluster') && CL.handle(req, res, u, clStats)) return;
   if (u !== '/' && u !== '/index.html') { res.writeHead(404); return res.end('404'); }
   if (!PAGE) { try { loadPage(); } catch (e) { res.writeHead(404); return res.end('404'); } }
   const et = 'W/"' + BUILD + '"';
@@ -640,6 +808,8 @@ setInterval(() => {
     if (r.size === 1 && S.sd && now - (S.snapAt || 0) >= 20000) { S.sd = false; S.snapAt = now; send(r.values().next().value, snapMsg(S, 'snap')); }
   }
 }, 5000);
+setInterval(flushPms, 100);
 if (SECRET === '') console.log('Uyarı: KUP_SECRET tanımlı değil; boş sunucuyu telefon bilgisiyle yeniden kurma imzasız çalışır.');
 
+CL.init(clStats);
 server.listen(PORT, () => console.log('Küp Dünya sunucusu :' + PORT));

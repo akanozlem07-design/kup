@@ -387,7 +387,7 @@ body.playing .hudel{visibility:visible}
     </label>
     <div class="lbl">Maksimum oyuncu (en az 2, en çok 100)
       <div class="row"><div class="grp" id="sfMaxq" style="flex:1"><button class="mc sm" data-v="2">2</button><button class="mc sm" data-v="10">10</button><button class="mc sm" data-v="20">20</button><button class="mc sm" data-v="50">50</button><button class="mc sm" data-v="100">100</button></div>
-      <input id="sfMax" type="number" min="2" max="100" value="20" inputmode="numeric" style="width:90px"></div>
+      <input id="sfMax" type="number" min="2" max="2000" value="20" inputmode="numeric" style="width:90px"></div>
     </div>
     <div id="sfWorld" class="form" style="width:100%">
       <div class="lbl">Oyun modu</div>
@@ -7152,6 +7152,7 @@ function netEvent(m){
     case 'pj':rpAdd(m.p);toast(m.p.name+' sunucuya katıldı.');updTag();sendSkin(m.p.id);break;
     case 'pq':var r=RP[m.id];if(r)toast(r.name+' sunucudan ayrıldı.');rpDel(m.id);updTag();break;
     case 'pm':rpMove(m);break;
+    case 'pms':if(m.l)m.l.forEach(function(e){rpMove({id:e[0],x:e[1],y:e[2],z:e[3],yaw:e[4],pitch:e[5],dim:e[6]});});break;
     case 'tod':todSync(m.v,m.snap);break;
     case 'ev':evRecv(m);break;
     case 'boat':boatNetRecv(m);break;
@@ -7779,7 +7780,7 @@ function leaveSrv(){
 }
 function joinSrv(h){
   if(joining)return;joining=true;toast('Sunucuya bağlanılıyor…');
-  syncHost(h).then(function(){return req('join',{host:h});}).then(function(r){
+  syncHost(h).then(function(){return req('join',{host:h,pms:1});}).then(function(r){
     var wid='sv_'+h+'_'+pid,ps=r.pos;
     var lg=store.get('kd_gen_'+h);
     if(r.gen&&lg&&lg!==r.gen)wipeSrvLocal(h,true); /* sunucu silinip yeniden açılmış: eski dünya/envanter gitsin */
